@@ -1,0 +1,6 @@
+{
+  "name": "GIÁO ÁN UPDATE AI",
+  "description": "Cập nhật giáo án thông minh — đối chiếu sách giáo khoa mới và tài liệu địa giới hành chính Việt Nam, bảo toàn nguyên vẹn định dạng Word gốc.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
