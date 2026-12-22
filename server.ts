@@ -5,17 +5,19 @@ import express from "express";
 import multer from "multer";
 import { createServer as createViteServer } from "vite";
 import { ingestUploadedFile, type StoredDocument } from "./server/documentReader.ts";
-import {
-  rewriteUnverifiedItemWithSgk,
-  runFullDocumentAnalysis,
-  runThreePassVerification,
-} from "./server/analyzer.ts";
+import { ingestDocumentWithCache } from "./server/documentService.ts";
 import {
   exportComparisonReportDocx,
   exportLessonDocx,
   exportUnverifiedDocx,
   exportUnverifiedXlsx,
-} from "./server/exportEngine.ts";
+  runSessionItemRewrite,
+  runSessionLessonAnalysis,
+  runThreePassVerification,
+} from "./server/lessonPlanService.ts";
+import { apiV1Router } from "./server/apiRoutes.ts";
+import { attachOptionalAuth, type AuthenticatedRequest } from "./server/authMiddleware.ts";
+import { securityHeadersMiddleware } from "./server/securityMiddleware.ts";
 import { buildSampleOldLessonDocx, buildSampleReferenceDocx } from "./server/sampleDocs.ts";
 import type {
   AnalysisSessionSnapshot,
@@ -110,7 +112,7 @@ const ALLOWED_EXTENSIONS = /\.(docx|pdf|png|jpe?g|webp|gif|bmp|txt|md)$/i;
 const upload = multer({
   storage: multer.memoryStorage(),
   limits: {
-    fileSize: 25 * 1024 * 1024, // 25MB per file
+    fileSize: 100 * 1024 * 1024, // Transport ceiling; dynamic maxUploadMb is enforced per admin config
     files: 20,
   },
   fileFilter: (_req, file, cb) => {
@@ -131,7 +133,13 @@ async function startServer() {
   const app = express();
   const PORT = Number(process.env.PORT) || 3000;
 
+  app.disable("x-powered-by");
+  app.use(securityHeadersMiddleware);
   app.use(express.json({ limit: "2mb" }));
+  app.use(attachOptionalAuth);
+
+  // Authenticated API Gateway v1 (Config, Auth/RBAC, Multi-Provider AI, Usage, Models)
+  app.use("/api/v1", apiV1Router);
 
   // Create or inspect session
   app.post("/api/session", (req, res) => {
@@ -165,7 +173,7 @@ async function startServer() {
           error:
             uploadErr instanceof Error
               ? uploadErr.message
-              : "Tải tệp lên thất bại. Vui lòng kiểm tra dung lượng (tối đa 25MB/tệp).",
+              : "Tải tệp lên thất bại. Vui lòng kiểm tra dung lượng tệp tải lên.",
         });
         return;
       }
@@ -201,7 +209,7 @@ async function startServer() {
           const docId = crypto.randomUUID();
           const orderIndex =
             category === "lesson" ? session.lessons.length : session.references.length;
-          const stored = await ingestUploadedFile(
+          const stored = await ingestDocumentWithCache(
             docId,
             decodedName,
             file.mimetype,
@@ -333,11 +341,12 @@ async function startServer() {
     };
 
     try {
-      const result = await runFullDocumentAnalysis(
+      const result = await runSessionLessonAnalysis(
         session.id,
         session.lessons,
         session.references,
-        (event) => writeEvent(event)
+        (event) => writeEvent(event),
+        (req as AuthenticatedRequest).authUser?.email
       );
       session.extractedFacts = result.extractedFacts;
       session.comparisons = result.comparisons;
@@ -426,12 +435,13 @@ async function startServer() {
         : undefined;
 
     try {
-      const updated = await rewriteUnverifiedItemWithSgk(
+      const updated = await runSessionItemRewrite(
         session.comparisons[idx],
         session.references,
         session.extractedFacts,
         session.comparisons,
-        supplementaryNote
+        supplementaryNote,
+        (req as AuthenticatedRequest).authUser?.email
       );
       session.comparisons[idx] = updated;
       session.verification = await runThreePassVerification(
@@ -481,11 +491,13 @@ async function startServer() {
 
     try {
       for (const idx of targetIndices) {
-        const updated = await rewriteUnverifiedItemWithSgk(
+        const updated = await runSessionItemRewrite(
           session.comparisons[idx],
           session.references,
           session.extractedFacts,
-          session.comparisons
+          session.comparisons,
+          undefined,
+          (req as AuthenticatedRequest).authUser?.email
         );
         session.comparisons[idx] = updated;
         if (updated.rewriteAudit?.outcome === "rewritten_verified") {
