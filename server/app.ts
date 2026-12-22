@@ -58,6 +58,12 @@ const ALLOWED_EXTENSIONS = new Set([
   ".txt",
 ]);
 
+const ALLOWED_MIME_PREFIXES = ["image/", "text/plain"];
+const ALLOWED_EXACT_MIMES = new Set([
+  "application/pdf",
+  "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+]);
+
 function cleanupExpiredSessions(): void {
   const cutoff = Date.now() - SESSION_TTL_MS;
   for (const [id, session] of sessions.entries()) {
@@ -67,7 +73,9 @@ function cleanupExpiredSessions(): void {
   }
 }
 
-setInterval(cleanupExpiredSessions, 10 * 60 * 1000).unref();
+if (process.env.VERCEL !== "1") {
+  setInterval(cleanupExpiredSessions, 10 * 60 * 1000).unref();
+}
 
 function createSession(): SessionState {
   const session: SessionState = {
@@ -226,7 +234,11 @@ export function createApiApp(): express.Express {
       for (const file of files) {
         const decodedName = decodeOriginalFilename(file.originalname || "tai_lieu");
         const ext = path.extname(decodedName).toLowerCase();
-        if (ext && !ALLOWED_EXTENSIONS.has(ext)) {
+        const mime = (file.mimetype || "").toLowerCase();
+        const isAllowedMime =
+          ALLOWED_EXACT_MIMES.has(mime) ||
+          ALLOWED_MIME_PREFIXES.some((p) => mime.startsWith(p));
+        if ((ext && !ALLOWED_EXTENSIONS.has(ext)) || (!ext && !isAllowedMime)) {
           uploadErrors.push(
             `Không hỗ trợ định dạng tệp "${decodedName}". Chỉ chấp nhận DOCX, PDF, ảnh hoặc TXT.`
           );
@@ -388,8 +400,13 @@ export function createApiApp(): express.Express {
     res.setHeader("X-Accel-Buffering", "no");
     res.flushHeaders?.();
 
+    let clientClosed = false;
+    req.on("close", () => {
+      clientClosed = true;
+    });
+
     const sendEvent = (event: AnalysisProgressEvent) => {
-      if (res.writableEnded) return;
+      if (clientClosed || res.writableEnded) return;
       res.write(`data: ${JSON.stringify(event)}\n\n`);
     };
 
@@ -806,6 +823,35 @@ export function createApiApp(): express.Express {
   app.use("/api", (_req, res) => {
     res.status(404).json({ error: "Không tìm thấy đường dẫn API." });
   });
+
+  // Express JSON error handler (catches malformed JSON body, payload too large, unexpected errors)
+  app.use(
+    (
+      err: unknown,
+      req: express.Request,
+      res: express.Response,
+      next: express.NextFunction
+    ) => {
+      if (res.headersSent) {
+        next(err);
+        return;
+      }
+      const maybeErr = err as { status?: number; type?: string; message?: string };
+      if (maybeErr?.type === "entity.parse.failed" || (err instanceof SyntaxError && maybeErr?.status === 400)) {
+        res.status(400).json({ error: "Dữ liệu JSON gửi lên không hợp lệ." });
+        return;
+      }
+      if (maybeErr?.type === "entity.too.large" || maybeErr?.status === 413) {
+        res.status(413).json({ error: "Dữ liệu gửi lên vượt quá giới hạn dung lượng cho phép." });
+        return;
+      }
+      if (req.path.startsWith("/api")) {
+        res.status(500).json({ error: "Lỗi máy chủ nội bộ. Vui lòng thử lại sau." });
+        return;
+      }
+      next(err);
+    }
+  );
 
   return app;
 }

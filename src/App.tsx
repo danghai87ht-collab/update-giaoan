@@ -304,25 +304,36 @@ export default function App() {
       const decoder = new TextDecoder("utf-8");
       let buffer = "";
 
+      const processChunk = (chunk: string) => {
+        const line = chunk.split("\n").find((l) => l.startsWith("data: "));
+        if (!line) return;
+        let evt: AnalysisProgressEvent;
+        try {
+          evt = JSON.parse(line.slice(6)) as AnalysisProgressEvent;
+        } catch {
+          return;
+        }
+        setProgress(evt);
+        if (evt.type === "complete" && evt.payload) {
+          setSession(normalizeSession(evt.payload));
+          setTimeout(() => setActiveTab("compare"), 450);
+        } else if (evt.type === "error") {
+          setAnalysisError(evt.error || evt.detail);
+        }
+      };
+
       while (true) {
         const { done, value } = await reader.read();
         if (done) break;
         buffer += decoder.decode(value, { stream: true });
         const events = buffer.split("\n\n");
         buffer = events.pop() ?? "";
-
         for (const chunk of events) {
-          const line = chunk.split("\n").find((l) => l.startsWith("data: "));
-          if (!line) continue;
-          const evt = JSON.parse(line.slice(6)) as AnalysisProgressEvent;
-          setProgress(evt);
-          if (evt.type === "complete" && evt.payload) {
-            setSession(normalizeSession(evt.payload));
-            setTimeout(() => setActiveTab("compare"), 450);
-          } else if (evt.type === "error") {
-            setAnalysisError(evt.error || evt.detail);
-          }
+          processChunk(chunk);
         }
+      }
+      if (buffer.trim()) {
+        processChunk(buffer);
       }
     } catch (err) {
       setAnalysisError(
@@ -441,12 +452,17 @@ export default function App() {
   const handleReverify = async () => {
     if (!session.sessionId) return;
     setIsReverifying(true);
+    setBootError(null);
     try {
       const raw = await fetchJson<unknown>(
         `/api/session/${session.sessionId}/reverify`,
         { method: "POST" }
       );
       setSession(normalizeSession(raw));
+    } catch (err) {
+      setBootError(
+        err instanceof Error ? err.message : "Không thể chạy lại kiểm tra 3 lượt."
+      );
     } finally {
       setIsReverifying(false);
     }

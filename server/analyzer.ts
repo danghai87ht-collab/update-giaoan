@@ -36,6 +36,11 @@ function formatGeminiError(err: unknown): string {
     return "Không có quyền truy cập Gemini API (401/403). Vui lòng kiểm tra lại GEMINI_API_KEY trên máy chủ.";
   }
   if (/RESOURCE_EXHAUSTED|429/i.test(msg)) {
+    const retryMatch = msg.match(/retry in\s+([0-9hms.\s]+)/i);
+    if (/per day|daily/i.test(msg)) {
+      const waitHint = retryMatch?.[1]?.trim();
+      return `Gemini API đã đạt giới hạn lượt gọi miễn phí trong ngày (429)${waitHint ? ` — thử lại sau ${waitHint}` : ""}. Vui lòng chờ đặt lại hạn mức hoặc nâng cấp gói API tại Google AI Studio.`;
+    }
     return "Gemini API đang đạt giới hạn lượt gọi (429). Vui lòng chờ ít giây rồi thử lại.";
   }
   return `Lỗi phân tích tài liệu từ Gemini: ${msg.slice(0, 260)}`;
@@ -49,7 +54,11 @@ async function withRetry<T>(fn: () => Promise<T>, retries = 2): Promise<T> {
     } catch (err) {
       lastErr = err;
       const msg = err instanceof Error ? err.message : String(err);
-      if (/API_KEY_INVALID|PERMISSION_DENIED|403|401/i.test(msg) || i === retries) {
+      const nonRetryable =
+        /API_KEY_INVALID|INVALID_ARGUMENT|PERMISSION_DENIED|403|401|400|per day|daily/i.test(
+          msg
+        );
+      if (nonRetryable || i === retries) {
         throw err;
       }
       await new Promise((res) => setTimeout(res, 1200 * (i + 1)));
