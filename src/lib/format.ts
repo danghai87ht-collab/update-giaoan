@@ -47,19 +47,26 @@ export function getDecisionLabel(decision: DecisionState): string {
   }
 }
 
-export async function triggerFileDownload(url: string, fallbackName: string): Promise<{
+import { ApiError, buildApiEndpointUrl } from "../services/apiClient.ts";
+
+export async function triggerFileDownload(pathOrUrl: string, fallbackName: string): Promise<{
   ok: boolean;
   appliedChanges?: string | null;
   preservedOriginal?: string | null;
   error?: string;
 }> {
   try {
-    const res = await fetch(url);
+    const resolvedUrl =
+      pathOrUrl.startsWith("http://") || pathOrUrl.startsWith("https://")
+        ? pathOrUrl
+        : buildApiEndpointUrl(pathOrUrl.replace(/^\/api\/v1/, "").replace(/^\/api/, ""));
+
+    const res = await fetch(resolvedUrl, { credentials: "omit" });
     if (!res.ok) {
       let msg = "Không thể tải tệp xuất.";
       try {
         const body = await res.json();
-        if (body?.error) msg = body.error;
+        if (body?.message || body?.error) msg = body.message || body.error;
       } catch {
         // ignore JSON parse error
       }
@@ -95,6 +102,9 @@ export async function triggerFileDownload(url: string, fallbackName: string): Pr
 
     return { ok: true, appliedChanges, preservedOriginal };
   } catch (err) {
+    if (err instanceof ApiError) {
+      return { ok: false, error: `${err.message} (${err.remediation})` };
+    }
     return {
       ok: false,
       error: err instanceof Error ? err.message : "Lỗi kết nối khi xuất tệp.",
