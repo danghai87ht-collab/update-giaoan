@@ -4,7 +4,7 @@
  */
 
 import { useCallback, useEffect, useState } from "react";
-import { Loader2, SearchCheck } from "lucide-react";
+import { AlertTriangle, ExternalLink, Loader2, RefreshCw, SearchCheck } from "lucide-react";
 import type {
   AnalysisProgressEvent,
   AnalysisSessionSnapshot,
@@ -17,6 +17,15 @@ import { ComparisonWorkspace } from "./components/ComparisonWorkspace.tsx";
 import { VerificationExportView } from "./components/VerificationExportView.tsx";
 
 type ActiveTab = "overview" | "upload" | "compare" | "export";
+
+interface GeminiConfigStatus {
+  configured: boolean;
+  envVarName: "GEMINI_API_KEY" | "GOOGLE_API_KEY";
+  model: string;
+  runtime: "vercel" | "node";
+  isPlaceholder: boolean;
+  message: string;
+}
 
 const EMPTY_SESSION: AnalysisSessionSnapshot = {
   sessionId: "",
@@ -70,6 +79,8 @@ export default function App() {
   const [activeTab, setActiveTab] = useState<ActiveTab>("overview");
   const [session, setSession] = useState<AnalysisSessionSnapshot>(EMPTY_SESSION);
   const [bootError, setBootError] = useState<string | null>(null);
+  const [configStatus, setConfigStatus] = useState<GeminiConfigStatus | null>(null);
+  const [isCheckingConfig, setIsCheckingConfig] = useState(false);
   const [isUploading, setIsUploading] = useState<DocumentCategory | null>(null);
   const [uploadNotice, setUploadNotice] = useState<{
     type: "error" | "info";
@@ -80,6 +91,18 @@ export default function App() {
   const [progress, setProgress] = useState<AnalysisProgressEvent | null>(null);
   const [analysisError, setAnalysisError] = useState<string | null>(null);
   const [isReverifying, setIsReverifying] = useState(false);
+
+  const checkConfigStatus = useCallback(async () => {
+    setIsCheckingConfig(true);
+    try {
+      const status = await fetchJson<GeminiConfigStatus>("/api/config/status");
+      setConfigStatus(status);
+    } catch {
+      // Keep silent if status check fails transiently; bootError handles server reachability
+    } finally {
+      setIsCheckingConfig(false);
+    }
+  }, []);
 
   const ensureSession = useCallback(async (): Promise<string> => {
     if (session.sessionId) return session.sessionId;
@@ -105,6 +128,13 @@ export default function App() {
           err instanceof Error ? err.message : "Không thể khởi tạo phiên làm việc."
         );
       });
+
+    fetchJson<GeminiConfigStatus>("/api/config/status")
+      .then((status) => {
+        if (active) setConfigStatus(status);
+      })
+      .catch(() => undefined);
+
     return () => {
       active = false;
     };
@@ -256,8 +286,11 @@ export default function App() {
       if (!res.ok) {
         let msg = `Không thể bắt đầu phân tích (${res.status}).`;
         try {
-          const body = (await res.json()) as { error?: string };
+          const body = (await res.json()) as { error?: string; code?: string };
           if (body.error) msg = body.error;
+          if (body.code === "GEMINI_API_KEY_MISSING") {
+            void checkConfigStatus();
+          }
         } catch {
           // ignore
         }
@@ -508,6 +541,59 @@ export default function App() {
         {bootError && (
           <div className="mb-6 p-4 rounded-xl bg-red-50 border border-red-200 text-sm text-red-900">
             {bootError}
+          </div>
+        )}
+
+        {configStatus && !configStatus.configured && (
+          <div className="mb-6 p-5 rounded-xl bg-amber-50 border border-amber-200 text-amber-950 space-y-3">
+            <div className="flex items-start gap-3">
+              <AlertTriangle className="w-5 h-5 text-amber-700 shrink-0 mt-0.5" />
+              <div className="space-y-1 text-sm">
+                <p className="font-semibold">
+                  Chưa cấu hình biến môi trường GEMINI_API_KEY trên máy chủ
+                </p>
+                <p className="text-amber-900/90 leading-relaxed">
+                  {configStatus.message} Khóa API chỉ được lưu ở phía máy chủ để đảm bảo
+                  an toàn bảo mật.
+                </p>
+              </div>
+            </div>
+            <ol className="list-decimal list-inside text-xs text-amber-900/90 space-y-1 pl-8">
+              <li>
+                Tạo khóa API tại Google AI Studio (nút liên kết bên dưới).
+              </li>
+              <li>
+                Trên <strong>Vercel</strong>: mở <strong>Project Settings → Environment Variables</strong>,
+                thêm biến <code className="px-1 py-0.5 bg-amber-100 rounded font-mono">GEMINI_API_KEY</code> (không dùng tiền tố <code className="px-1 py-0.5 bg-amber-100 rounded font-mono">VITE_</code>), chọn Production/Preview rồi nhấn <strong>Redeploy</strong>.
+              </li>
+              <li>
+                Trên môi trường cục bộ / AI Studio: thêm <code className="px-1 py-0.5 bg-amber-100 rounded font-mono">GEMINI_API_KEY</code> vào <strong>Secrets</strong> hoặc tệp <code className="px-1 py-0.5 bg-amber-100 rounded font-mono">.env</code>.
+              </li>
+            </ol>
+            <div className="flex flex-wrap items-center gap-3 pl-8 pt-1">
+              <a
+                href="https://aistudio.google.com/apikey"
+                target="_blank"
+                rel="noopener noreferrer"
+                className="inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-semibold text-white bg-amber-800 hover:bg-amber-900 rounded-lg transition-colors"
+              >
+                Lấy Gemini API Key
+                <ExternalLink className="w-3.5 h-3.5" />
+              </a>
+              <button
+                type="button"
+                onClick={checkConfigStatus}
+                disabled={isCheckingConfig}
+                className="inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-semibold text-amber-900 bg-white border border-amber-300 hover:bg-amber-100 rounded-lg transition-colors cursor-pointer disabled:opacity-60"
+              >
+                {isCheckingConfig ? (
+                  <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                ) : (
+                  <RefreshCw className="w-3.5 h-3.5" />
+                )}
+                Kiểm tra lại cấu hình
+              </button>
+            </div>
           </div>
         )}
 

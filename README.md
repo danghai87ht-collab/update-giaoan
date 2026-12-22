@@ -11,11 +11,22 @@
 
 ## Kiến trúc & Bảo mật khóa API
 
-- Frontend (React + Vite + Tailwind) gọi trực tiếp các route `/api/session/*` trên cùng máy chủ Express.
-- Dữ liệu tài liệu và kết quả phân tích được xử lý tạm thời trong bộ nhớ phiên trên máy chủ (tự động dọn sau 2 giờ), không lưu vào trình duyệt.
-- Biến môi trường `GEMINI_API_KEY` được giữ hoàn toàn ở phía máy chủ; mỗi lần gọi AI đều kiểm tra rỗng và khởi tạo mới `GoogleGenAI({ apiKey })` ngay trong hàm xử lý.
+- **Chạy chung một codebase cho cả cục bộ/AI Studio và Vercel**:
+  - Cục bộ / Node.js: `server.ts` gọi `createApiApp()` từ `server/app.ts` cùng Vite/static `dist/`.
+  - Vercel: `vercel.json` định tuyến `/api/*` tới `api/index.ts` (dùng chung `createApiApp()`), không cần tách Backend riêng hay cấu hình CORS.
+- **Lấy và kiểm tra API key an toàn ở phía máy chủ**:
+  - `server/config.ts` đọc động `process.env.GEMINI_API_KEY` (hỗ trợ dự phòng `GOOGLE_API_KEY`) trên từng lần gọi AI, loại bỏ giá trị mẫu/rỗng và khởi tạo mới `new GoogleGenAI({ apiKey })` ngay trong hàm xử lý.
+  - Endpoint `GET /api/config/status` chỉ trả trạng thái đã cấu hình hay chưa (`configured: true/false`), **tuyệt đối không trả về khóa API thô**.
+  - Không có ô nhập API key hay lưu khóa trong `localStorage`/`sessionStorage` trên trình duyệt.
 
-## Biến môi trường (`.env`)
+## Triển khai lên Vercel không bị lỗi
 
-- `GEMINI_API_KEY`: Khóa Gemini API cấu hình trên máy chủ (Secrets / `.env`).
-- `PORT`: Cổng chạy máy chủ (mặc định `3000`).
+1. Lấy khóa API tại [Google AI Studio](https://aistudio.google.com/apikey).
+2. Import dự án lên **Vercel** (giữ nguyên `vercel.json`, `buildCommand`: `npm run build`, `outputDirectory`: `dist`).
+3. Vào **Project Settings → Environment Variables**, thêm:
+   - Key: `GEMINI_API_KEY`
+   - Value: *(khóa API vừa tạo — không thêm tiền tố `VITE_`)*
+   - Chọn đầy đủ môi trường **Production**, **Preview** (và **Development** nếu cần).
+4. Nhấn **Redeploy** để áp dụng biến môi trường.
+
+> Lưu ý vận hành: Dữ liệu phiên làm việc (tài liệu đã tải lên và kết quả phân tích) hiện được lưu tạm trong bộ nhớ RAM của máy chủ. Khi chạy trên Vercel Serverless đa instance hoặc sau khi instance ngủ đông, phiên tạm có thể được làm mới nếu chuyển giữa các instance.

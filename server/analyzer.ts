@@ -10,27 +10,17 @@ import type {
   VerificationSummary,
 } from "../src/types.ts";
 import type { StoredDocument } from "./documentReader.ts";
+import {
+  GEMINI_MODEL_NAME,
+  createGeminiClient,
+  redactSecret,
+} from "./config.ts";
 
-const MODEL_NAME = "gemini-helium";
+const MODEL_NAME = GEMINI_MODEL_NAME;
 const MAX_INLINE_FILE_BYTES = 14 * 1024 * 1024; // 14MB safe inline base64 cap per call
 
-function createGeminiClient(): GoogleGenAI {
-  const apiKey = (process.env.GEMINI_API_KEY ?? "").trim();
-  if (!apiKey) {
-    throw new Error(
-      "Chưa cấu hình biến môi trường GEMINI_API_KEY trên máy chủ. Vui lòng thiết lập khóa Gemini trong Secrets."
-    );
-  }
-  return new GoogleGenAI({
-    apiKey,
-    httpOptions: { headers: { "User-Agent": "aistudio-build" } },
-  });
-}
-
 function redactKey(text: string): string {
-  const key = (process.env.GEMINI_API_KEY ?? "").trim();
-  if (!key || key.length < 8) return text;
-  return text.split(key).join("[GEMINI_API_KEY]");
+  return redactSecret(text);
 }
 
 function formatGeminiError(err: unknown): string {
