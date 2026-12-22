@@ -15,12 +15,8 @@ import { OverviewSection } from "./components/OverviewSection.tsx";
 import { UploadWorkspace } from "./components/UploadWorkspace.tsx";
 import { ComparisonWorkspace } from "./components/ComparisonWorkspace.tsx";
 import { VerificationExportView } from "./components/VerificationExportView.tsx";
-import {
-  SystemSettingsView,
-  type AuthUserPublic,
-} from "./components/SystemSettingsView.tsx";
 
-type ActiveTab = "overview" | "upload" | "compare" | "export" | "settings";
+type ActiveTab = "overview" | "upload" | "compare" | "export";
 
 const EMPTY_SESSION: AnalysisSessionSnapshot = {
   sessionId: "",
@@ -47,13 +43,6 @@ export default function App() {
   const [progress, setProgress] = useState<AnalysisProgressEvent | null>(null);
   const [analysisError, setAnalysisError] = useState<string | null>(null);
   const [isReverifying, setIsReverifying] = useState(false);
-  // Strict in-memory only auth state (NEVER stored in localStorage or sessionStorage)
-  const [authToken, setAuthToken] = useState<string | null>(null);
-  const [authUser, setAuthUser] = useState<AuthUserPublic | null>(null);
-
-  const authHeader = useCallback((): Record<string, string> => {
-    return authToken ? { Authorization: `Bearer ${authToken}` } : {};
-  }, [authToken]);
 
   const ensureSession = useCallback(async (): Promise<string> => {
     if (session.sessionId) return session.sessionId;
@@ -226,10 +215,7 @@ export default function App() {
 
     try {
       const sid = await ensureSession();
-      const res = await fetch(`/api/session/${sid}/analyze`, {
-        method: "POST",
-        headers: authHeader(),
-      });
+      const res = await fetch(`/api/session/${sid}/analyze`, { method: "POST" });
       if (!res.ok || !res.body) {
         const errBody = await res.json().catch(() => ({}));
         throw new Error(errBody?.error || "Không thể bắt đầu phiên nghiên cứu.");
@@ -309,7 +295,7 @@ export default function App() {
       `/api/session/${session.sessionId}/comparisons/${itemId}/rewrite`,
       {
         method: "POST",
-        headers: { "Content-Type": "application/json", ...authHeader() },
+        headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ supplementaryNote }),
       }
     );
@@ -339,7 +325,7 @@ export default function App() {
     if (!session.sessionId) return { ok: false, error: "Phiên chưa sẵn sàng." };
     const res = await fetch(
       `/api/session/${session.sessionId}/comparisons/rewrite-unverified`,
-      { method: "POST", headers: authHeader() }
+      { method: "POST" }
     );
     const data = await res.json().catch(() => ({}));
     if (!res.ok) {
@@ -374,7 +360,6 @@ export default function App() {
     { id: "upload", label: "Tải tài liệu" },
     { id: "compare", label: "Đối chiếu" },
     { id: "export", label: "Kiểm tra & Xuất" },
-    { id: "settings", label: "Cài đặt" },
   ];
 
   return (
@@ -513,17 +498,6 @@ export default function App() {
             onReverify={handleReverify}
             onGoToCompare={() => setActiveTab("compare")}
             onGoToUpload={() => setActiveTab("upload")}
-          />
-        )}
-
-        {activeTab === "settings" && (
-          <SystemSettingsView
-            authToken={authToken}
-            authUser={authUser}
-            onAuthChange={(token, user) => {
-              setAuthToken(token);
-              setAuthUser(user);
-            }}
           />
         )}
       </main>

@@ -1,9 +1,4 @@
-import {
-  executeWithActiveProvider,
-  getActivePublicProfile,
-  getGatewaySettings,
-} from "./aiProvider.ts";
-import { redactSecrets } from "./securityMiddleware.ts";
+import { GoogleGenAI } from "@google/genai";
 import type {
   AnalysisProgressEvent,
   ChangeStatus,
@@ -16,31 +11,44 @@ import type {
 } from "../src/types.ts";
 import type { StoredDocument } from "./documentReader.ts";
 
+const MODEL_NAME = "gemini-helium";
 const MAX_INLINE_FILE_BYTES = 14 * 1024 * 1024; // 14MB safe inline base64 cap per call
 
-function hasConfiguredProvider(): boolean {
-  if (getGatewaySettings().disconnected) return false;
-  const active = getActivePublicProfile();
-  if (!active) return false;
-  return active.hasApiKey || active.provider === "ollama" || active.provider === "custom";
+function createGeminiClient(): GoogleGenAI {
+  const apiKey = (process.env.GEMINI_API_KEY ?? "").trim();
+  if (!apiKey) {
+    throw new Error(
+      "Chưa cấu hình biến môi trường GEMINI_API_KEY trên máy chủ. Vui lòng thiết lập khóa Gemini trong Secrets."
+    );
+  }
+  return new GoogleGenAI({
+    apiKey,
+    httpOptions: { headers: { "User-Agent": "aistudio-build" } },
+  });
 }
 
-function formatAiError(err: unknown): string {
+function redactKey(text: string): string {
+  const key = (process.env.GEMINI_API_KEY ?? "").trim();
+  if (!key || key.length < 8) return text;
+  return text.split(key).join("[GEMINI_API_KEY]");
+}
+
+function formatGeminiError(err: unknown): string {
   const raw = err instanceof Error ? err.message : String(err);
-  const msg = redactSecrets(raw);
-  if (/NGẮT KẾT NỐI|Chưa cấu hình API Key|Chưa có cấu hình/i.test(msg)) {
+  const msg = redactKey(raw);
+  if (/GEMINI_API_KEY/i.test(msg)) {
     return msg;
   }
   if (/API_KEY_INVALID|INVALID_ARGUMENT|400/i.test(msg)) {
-    return `Lỗi yêu cầu API AI (${msg.slice(0, 180)}). Vui lòng kiểm tra tệp tải lên hoặc cấu hình máy chủ trong Cài đặt hệ thống.`;
+    return `Lỗi yêu cầu Gemini API (${msg.slice(0, 180)}). Vui lòng kiểm tra tệp tải lên hoặc biến môi trường GEMINI_API_KEY.`;
   }
   if (/PERMISSION_DENIED|403|401|UNAUTHORIZED/i.test(msg)) {
-    return "Không có quyền truy cập API AI (401/403). Vui lòng kiểm tra API Key trong mục Cài đặt hệ thống → Kết nối máy chủ và API.";
+    return "Không có quyền truy cập Gemini API (401/403). Vui lòng kiểm tra lại GEMINI_API_KEY trên máy chủ.";
   }
   if (/RESOURCE_EXHAUSTED|429/i.test(msg)) {
-    return "Nhà cung cấp AI đang đạt giới hạn lượt gọi (429). Vui lòng chờ ít giây rồi thử lại.";
+    return "Gemini API đang đạt giới hạn lượt gọi (429). Vui lòng chờ ít giây rồi thử lại.";
   }
-  return `Lỗi phân tích tài liệu từ máy chủ AI: ${msg.slice(0, 260)}`;
+  return `Lỗi phân tích tài liệu từ Gemini: ${msg.slice(0, 260)}`;
 }
 
 async function withRetry<T>(fn: () => Promise<T>, retries = 2): Promise<T> {
@@ -113,8 +121,8 @@ function chunkParagraphs(
  * Step 2: Read textbook / administrative boundary documents (text + multimodal OCR for PDF/image).
  */
 async function extractFactsFromReference(
-  doc: StoredDocument,
-  accountEmail?: string
+  ai: GoogleGenAI,
+  doc: StoredDocument
 ): Promise<{ facts: ExtractedFact[]; ocrText?: string }> {
   const systemInstruction = `Bạn là chuyên gia phân tích sách giáo khoa Việt Nam và văn bản hành chính nhà nước.
 NHIỆM VỤ BẮT BUỘC:
@@ -217,31 +225,32 @@ NHIỆM VỤ BẮT BUỘC:
         ? `\n\nVăn bản lớp chữ trích thêm từ PDF (tham khảo đối chiếu):\n${doc.fullText.slice(0, 12000)}`
         : "";
 
-    const resp = await withRetry(() =>
-      executeWithActiveProvider(
-        {
-          systemInstruction,
-          prompt: `Hãy đọc kỹ tài liệu "${doc.meta.name}" (bao gồm văn bản, bảng biểu, bản đồ, chú thích, biểu đồ, số liệu) và trích xuất toàn bộ dữ liệu chính xác theo lược đồ JSON.${extraTextHint}`,
-          inlineAttachments: [
-            {
-              type: blockType,
-              mimeType: doc.meta.mimeType,
-              dataBase64: base64Data,
-            },
-          ],
-          jsonSchema: schema,
-          expectJson: true,
-          thinkingLevel: "medium",
+    const interaction = await withRetry(() =>
+      ai.interactions.create({
+        model: MODEL_NAME,
+        system_instruction: systemInstruction,
+        input: [
+          {
+            type: blockType,
+            mime_type: doc.meta.mimeType,
+            data: base64Data,
+          },
+          {
+            type: "text",
+            text: `Hãy đọc kỹ tài liệu "${doc.meta.name}" (bao gồm văn bản, bảng biểu, bản đồ, chú thích, biểu đồ, số liệu) và trích xuất toàn bộ dữ liệu chính xác theo lược đồ JSON.${extraTextHint}`,
+          },
+        ],
+        response_format: {
+          type: "text",
+          mime_type: "application/json",
+          schema,
         },
-        {
-          action: "analyze_document",
-          accountEmail,
-          documentsProcessed: 1,
-        }
-      )
+        generation_config: { thinking_level: "medium" },
+        store: false,
+      })
     );
 
-    const parsed = safeParseJson<RawFactResp>(resp.text, { facts: [] });
+    const parsed = safeParseJson<RawFactResp>(interaction.output_text, { facts: [] });
     if (parsed.ocrSummary) ocrCombined = parsed.ocrSummary;
     for (const f of parsed.facts ?? []) {
       results.push({
@@ -264,24 +273,22 @@ NHIỆM VỤ BẮT BUỘC:
       .map((p) => `[${p.locationLabel}] ${p.text}`)
       .join("\n");
 
-    const resp = await withRetry(() =>
-      executeWithActiveProvider(
-        {
-          systemInstruction,
-          prompt: `Tài liệu nguồn: "${doc.meta.name}" (Phần ${i + 1}/${chunks.length})\n\nNội dung:\n${chunkText}\n\nHãy trích xuất toàn bộ thông tin địa giới hành chính, địa danh, số liệu thống kê, đơn vị, mốc thời gian và kiến thức chuyên môn có trong phần tài liệu này.`,
-          jsonSchema: schema,
-          expectJson: true,
-          thinkingLevel: "medium",
+    const interaction = await withRetry(() =>
+      ai.interactions.create({
+        model: MODEL_NAME,
+        system_instruction: systemInstruction,
+        input: `Tài liệu nguồn: "${doc.meta.name}" (Phần ${i + 1}/${chunks.length})\n\nNội dung:\n${chunkText}\n\nHãy trích xuất toàn bộ thông tin địa giới hành chính, địa danh, số liệu thống kê, đơn vị, mốc thời gian và kiến thức chuyên môn có trong phần tài liệu này.`,
+        response_format: {
+          type: "text",
+          mime_type: "application/json",
+          schema,
         },
-        {
-          action: "analyze_document",
-          accountEmail,
-          documentsProcessed: i === 0 ? 1 : 0,
-        }
-      )
+        generation_config: { thinking_level: "medium" },
+        store: false,
+      })
     );
 
-    const parsed = safeParseJson<RawFactResp>(resp.text, { facts: [] });
+    const parsed = safeParseJson<RawFactResp>(interaction.output_text, { facts: [] });
     for (const f of parsed.facts ?? []) {
       results.push({
         ...f,
@@ -298,11 +305,11 @@ NHIỆM VỤ BẮT BUỘC:
  * Steps 1, 3, 4: Cross-reference each chunk of a lesson plan against extracted textbook & admin facts.
  */
 async function compareLessonChunk(
+  ai: GoogleGenAI,
   lesson: StoredDocument,
   chunk: DocumentParagraphNode[],
   facts: ExtractedFact[],
-  referenceRawExcerpt: string,
-  accountEmail?: string
+  referenceRawExcerpt: string
 ): Promise<ComparisonItem[]> {
   const systemInstruction = `Bạn là chuyên gia kiểm định và cập nhật giáo án phổ thông Việt Nam.
 MỤC TIÊU TỐI THƯỢNG:
@@ -406,11 +413,11 @@ NGUYÊN TẮC BẮT BUỘC:
     required: ["items"],
   };
 
-  const resp = await withRetry(() =>
-    executeWithActiveProvider(
-      {
-        systemInstruction,
-        prompt: `=== DỮ LIỆU CĂN CỨ TỪ SÁCH GIÁO KHOA MỚI & TÀI LIỆU ĐỊA GIỚI ===
+  const interaction = await withRetry(() =>
+    ai.interactions.create({
+      model: MODEL_NAME,
+      system_instruction: systemInstruction,
+      input: `=== DỮ LIỆU CĂN CỨ TỪ SÁCH GIÁO KHOA MỚI & TÀI LIỆU ĐỊA GIỚI ===
 ${factsText || "(Chưa trích xuất được sự kiện có cấu trúc — chỉ đối chiếu với trích đoạn nguồn bên dưới)"}
 
 === TRÍCH ĐOẠN VĂN BẢN GỐC CỦA TÀI LIỆU NGUỒN (ĐỐI CHIẾU BỔ SUNG) ===
@@ -420,16 +427,14 @@ ${referenceRawExcerpt.slice(0, 20000)}
 ${lessonBlock}
 
 Hãy rà soát từng đoạn văn giáo án trên, đối chiếu chính xác với căn cứ tài liệu nguồn và trả về kết quả đối chiếu theo JSON schema. Chỉ trả về những mục chứa thông tin địa giới, địa danh, đơn vị hành chính, số liệu thống kê, công trình, cơ quan, hoặc kiến thức chuyên môn cần cập nhật / cần xác minh / đã kiểm tra khớp.`,
-        jsonSchema: schema,
-        expectJson: true,
-        thinkingLevel: "medium",
+      response_format: {
+        type: "text",
+        mime_type: "application/json",
+        schema,
       },
-      {
-        action: "compare_documents",
-        accountEmail,
-        documentsProcessed: 0,
-      }
-    )
+      generation_config: { thinking_level: "medium" },
+      store: false,
+    })
   );
 
   type RawCompareResp = {
@@ -446,7 +451,7 @@ Hãy rà soát từng đoạn văn giáo án trên, đối chiếu chính xác v
     }>;
   };
 
-  const parsed = safeParseJson<RawCompareResp>(resp.text, { items: [] });
+  const parsed = safeParseJson<RawCompareResp>(interaction.output_text, { items: [] });
   const nodeLookup = new Map(chunk.map((p) => [p.nodeId, p]));
   const items: ComparisonItem[] = [];
 
@@ -696,9 +701,10 @@ export async function runThreePassVerification(
     });
   }
 
-  // Optional live AI Pass 3 semantic consistency audit via active provider adapter
-  if (useAiConsistencyPass && hasConfiguredProvider() && comparisons.length > 0 && lessons.length > 0) {
+  // Optional live Gemini AI Pass 3 semantic consistency audit
+  if (useAiConsistencyPass && (process.env.GEMINI_API_KEY ?? "").trim() && comparisons.length > 0 && lessons.length > 0) {
     try {
+      const ai = createGeminiClient();
       const postUpdateSample = lessons
         .map((lesson) => {
           const updatedLines = lesson.paragraphs
@@ -732,20 +738,19 @@ export async function runThreePassVerification(
         required: ["findings"],
       };
 
-      const resp = await executeWithActiveProvider(
-        {
-          systemInstruction:
-            "Bạn là chuyên gia kiểm định giáo án Việt Nam thực hiện Lượt 3: kiểm tra tính nhất quán giữa phần yêu cầu cần đạt, nội dung bài học, bảng biểu, ví dụ và câu hỏi trong giáo án SAU khi đã áp dụng các cập nhật. Chỉ báo cáo mâu thuẫn có thật (nếu không có mâu thuẫn thì trả về mảng rỗng).",
-          prompt: postUpdateSample,
-          jsonSchema: consistencySchema,
-          expectJson: true,
-          thinkingLevel: "low",
+      const resp = await ai.interactions.create({
+        model: MODEL_NAME,
+        system_instruction:
+          "Bạn là chuyên gia kiểm định giáo án Việt Nam thực hiện Lượt 3: kiểm tra tính nhất quán giữa phần yêu cầu cần đạt, nội dung bài học, bảng biểu, ví dụ và câu hỏi trong giáo án SAU khi đã áp dụng các cập nhật. Chỉ báo cáo mâu thuẫn có thật (nếu không có mâu thuẫn thì trả về mảng rỗng).",
+        input: postUpdateSample,
+        response_format: {
+          type: "text",
+          mime_type: "application/json",
+          schema: consistencySchema,
         },
-        {
-          action: "verify_content",
-          documentsProcessed: 0,
-        }
-      );
+        generation_config: { thinking_level: "low" },
+        store: false,
+      });
 
       const parsed = safeParseJson<{
         findings: Array<{
@@ -756,7 +761,7 @@ export async function runThreePassVerification(
           message: string;
           suggestion: string;
         }>;
-      }>(resp.text, { findings: [] });
+      }>(resp.output_text, { findings: [] });
 
       for (const f of parsed.findings ?? []) {
         pass3Findings.push({
@@ -847,8 +852,7 @@ export async function runFullDocumentAnalysis(
   _sessionId: string,
   lessons: StoredDocument[],
   references: StoredDocument[],
-  emit: (event: AnalysisProgressEvent) => void,
-  accountEmail?: string
+  emit: (event: AnalysisProgressEvent) => void
 ): Promise<{
   extractedFacts: ExtractedFact[];
   comparisons: ComparisonItem[];
@@ -863,17 +867,8 @@ export async function runFullDocumentAnalysis(
       "Vui lòng tải lên ít nhất một sách giáo khoa mới hoặc tài liệu địa giới hành chính làm căn cứ."
     );
   }
-  if (getGatewaySettings().disconnected) {
-    throw new Error(
-      "Kết nối máy chủ AI đang ở trạng thái NGẮT KẾT NỐI. Vui lòng kết nối lại trong mục Cài đặt hệ thống."
-    );
-  }
-  if (!hasConfiguredProvider()) {
-    throw new Error(
-      "Chưa cấu hình API Key trên máy chủ. Vui lòng mở mục Cài đặt hệ thống → Kết nối máy chủ và API để thiết lập."
-    );
-  }
 
+  const ai = createGeminiClient();
   const warnings: string[] = [];
 
   try {
@@ -896,27 +891,23 @@ export async function runFullDocumentAnalysis(
           lesson.buffer.length <= MAX_INLINE_FILE_BYTES
         ) {
           const ocrResp = await withRetry(() =>
-            executeWithActiveProvider(
-              {
-                prompt:
-                  "Hãy chép lại NGUYÊN VĂN toàn bộ văn bản, tiêu đề và bảng biểu trong giáo án này theo đúng thứ tự dòng.",
-                inlineAttachments: [
-                  {
-                    type: lesson.meta.format === "image" ? "image" : "document",
-                    mimeType: lesson.meta.mimeType,
-                    dataBase64: lesson.buffer.toString("base64"),
-                  },
-                ],
-                thinkingLevel: "medium",
-              },
-              {
-                action: "analyze_document",
-                accountEmail,
-                documentsProcessed: 1,
-              }
-            )
+            ai.interactions.create({
+              model: MODEL_NAME,
+              input: [
+                {
+                  type: lesson.meta.format === "image" ? "image" : "document",
+                  mime_type: lesson.meta.mimeType,
+                  data: lesson.buffer.toString("base64"),
+                },
+                {
+                  type: "text",
+                  text: "Hãy chép lại NGUYÊN VĂN toàn bộ văn bản, tiêu đề và bảng biểu trong giáo án này theo đúng thứ tự dòng.",
+                },
+              ],
+              store: false,
+            })
           );
-          const text = ocrResp.text || "";
+          const text = ocrResp.output_text || "";
           lesson.fullText = text;
           lesson.paragraphs = text
             .split(/\r?\n/)
@@ -962,7 +953,7 @@ export async function runFullDocumentAnalysis(
         percent: 25 + Math.round(((i + 0.5) / references.length) * 25),
       });
 
-      const { facts, ocrText } = await extractFactsFromReference(ref, accountEmail);
+      const { facts, ocrText } = await extractFactsFromReference(ai, ref);
       extractedFacts.push(...facts);
       if (ocrText) {
         ref.meta.extractedPreview = ocrText.slice(0, 320);
@@ -1014,11 +1005,11 @@ export async function runFullDocumentAnalysis(
         });
 
         const items = await compareLessonChunk(
+          ai,
           lesson,
           chunks[cIdx],
           extractedFacts,
-          referenceRawExcerpt,
-          accountEmail
+          referenceRawExcerpt
         );
         allComparisons.push(...items);
         processedChunks++;
@@ -1079,7 +1070,7 @@ export async function runFullDocumentAnalysis(
       warnings,
     };
   } catch (err) {
-    throw new Error(formatAiError(err));
+    throw new Error(formatGeminiError(err));
   }
 }
 
@@ -1183,14 +1174,9 @@ export async function rewriteUnverifiedItemWithSgk(
   references: StoredDocument[],
   extractedFacts: ExtractedFact[],
   allComparisons: ComparisonItem[],
-  supplementaryNote?: string,
-  accountEmail?: string
+  supplementaryNote?: string
 ): Promise<ComparisonItem> {
-  if (!hasConfiguredProvider()) {
-    throw new Error(
-      "Chưa cấu hình API Key hoặc máy chủ AI đang ngắt kết nối. Vui lòng thiết lập trong Cài đặt hệ thống."
-    );
-  }
+  const ai = createGeminiClient();
   const nowIso = new Date().toISOString();
   const cleanNote = (supplementaryNote ?? "").trim();
 
@@ -1289,11 +1275,10 @@ QUY TẮC BẮT BUỘC CHỐNG BỊA ĐẶT VÀ CHỐNG DỮ LIỆU CŨ:
   };
 
   // Attach any inline image/scanned PDF references (up to 2 files, <= 12MB each) for OCR deep-check
-  const inlineAttachments: Array<{
-    type: "image" | "document";
-    mimeType: string;
-    dataBase64: string;
-  }> = [];
+  const inlineBlocks: Array<
+    | { type: "image" | "document"; mime_type: string; data: string }
+    | { type: "text"; text: string }
+  > = [];
 
   let attachedCount = 0;
   for (const ref of references) {
@@ -1303,10 +1288,10 @@ QUY TẮC BẮT BUỘC CHỐNG BỊA ĐẶT VÀ CHỐNG DỮ LIỆU CŨ:
       (ref.meta.format === "image" || ref.meta.format === "pdf") &&
       ref.buffer.length <= 12 * 1024 * 1024
     ) {
-      inlineAttachments.push({
+      inlineBlocks.push({
         type: ref.meta.format === "image" ? "image" : "document",
-        mimeType: ref.meta.mimeType,
-        dataBase64: ref.buffer.toString("base64"),
+        mime_type: ref.meta.mimeType,
+        data: ref.buffer.toString("base64"),
       });
       attachedCount++;
     }
@@ -1335,25 +1320,27 @@ ${fullRefBlocks.slice(0, 42000)}
 Hãy rà soát lại sâu toàn bộ tài liệu trên (kể cả phần bảng biểu, chú thích, ảnh đính kèm). Nếu đủ căn cứ, hãy viết lại nội dung thật chuẩn xác khớp SGK để thay thế "${item.oldSnippet}". Nếu vẫn không có căn cứ, tuyệt đối KHÔNG bịa đặt và trả về outcome = "still_insufficient".`;
 
   try {
-    const rewriteResp = await withRetry(() =>
-      executeWithActiveProvider(
-        {
-          systemInstruction: rewriteSystemInstruction,
-          prompt: promptText,
-          inlineAttachments: inlineAttachments.length > 0 ? inlineAttachments : undefined,
-          jsonSchema: rewriteSchema,
-          expectJson: true,
-          thinkingLevel: "high",
+    const interactionInput =
+      inlineBlocks.length > 0
+        ? [...inlineBlocks, { type: "text" as const, text: promptText }]
+        : promptText;
+
+    const rewriteInteraction = await withRetry(() =>
+      ai.interactions.create({
+        model: MODEL_NAME,
+        system_instruction: rewriteSystemInstruction,
+        input: interactionInput,
+        response_format: {
+          type: "text",
+          mime_type: "application/json",
+          schema: rewriteSchema,
         },
-        {
-          action: "update_lesson_plan",
-          accountEmail,
-          documentsProcessed: 1,
-        }
-      )
+        generation_config: { thinking_level: "high" },
+        store: false,
+      })
     );
 
-    const draft = safeParseJson<RewriteResp>(rewriteResp.text, {
+    const draft = safeParseJson<RewriteResp>(rewriteInteraction.output_text, {
       outcome: "still_insufficient",
       rewrittenSnippet: item.oldSnippet,
       changeType: "Chưa đủ căn cứ",
@@ -1419,33 +1406,31 @@ Hãy rà soát lại sâu toàn bộ tài liệu trên (kể cả phần bảng 
     };
 
     const auditResp = await withRetry(() =>
-      executeWithActiveProvider(
-        {
-          systemInstruction:
-            "Bạn là kiểm toán viên chất lượng giáo án. Kiểm tra đoạn văn AI vừa viết lại so với trích dẫn SGK nguồn và danh sách dữ liệu cũ. Kiểm tra: (1) Mọi số liệu, đơn vị, mốc thời gian, tên địa danh trong bản viết lại có khớp chính xác trích dẫn nguồn không? Có tự làm tròn hay suy diễn không? (2) Có còn sót địa danh/số liệu cũ nào không? Nếu đạt hoàn toàn trả về consistencyPassed = true, ngược lại false và liệt kê warnings rõ ràng.",
-          prompt: `Câu cũ: "${item.oldSnippet}"
+      ai.interactions.create({
+        model: MODEL_NAME,
+        system_instruction:
+          "Bạn là kiểm toán viên chất lượng giáo án. Kiểm tra đoạn văn AI vừa viết lại so với trích dẫn SGK nguồn và danh sách dữ liệu cũ. Kiểm tra: (1) Mọi số liệu, đơn vị, mốc thời gian, tên địa danh trong bản viết lại có khớp chính xác trích dẫn nguồn không? Có tự làm tròn hay suy diễn không? (2) Có còn sót địa danh/số liệu cũ nào không? Nếu đạt hoàn toàn trả về consistencyPassed = true, ngược lại false và liệt kê warnings rõ ràng.",
+        input: `Câu cũ: "${item.oldSnippet}"
 Bản AI viết lại: "${rewritten}"
 Trích dẫn nguồn khai báo: "${quote || "(không có)"}" (Tệp: ${draft.sourceFile || "nguồn bổ sung"}, ${draft.sourceLocation || ""})
 Danh sách dữ liệu cũ cần loại bỏ:
 ${oldTermsWarningBlock}
 Đoạn căn cứ giáo viên bổ sung (nếu có): ${cleanNote || "(không có)"}`,
-          jsonSchema: auditSchema,
-          expectJson: true,
-          thinkingLevel: "low",
+        response_format: {
+          type: "text",
+          mime_type: "application/json",
+          schema: auditSchema,
         },
-        {
-          action: "verify_content",
-          accountEmail,
-          documentsProcessed: 0,
-        }
-      )
+        generation_config: { thinking_level: "low" },
+        store: false,
+      })
     );
 
     const audit = safeParseJson<{
       consistencyPassed: boolean;
       auditNote: string;
       warnings: string[];
-    }>(auditResp.text, {
+    }>(auditResp.output_text, {
       consistencyPassed: false,
       auditNote: "Không hoàn tất bước tự kiểm tra chéo.",
       warnings: ["Cần giáo viên đọc đối chiếu thủ công."],
@@ -1464,7 +1449,7 @@ ${oldTermsWarningBlock}
     const fullyClean =
       audit.consistencyPassed &&
       residualOldTermsFound.length === 0 &&
-      (quoteVerified || Boolean(cleanNote) || inlineAttachments.length > 0);
+      (quoteVerified || Boolean(cleanNote) || inlineBlocks.length > 0);
 
     return {
       ...item,
@@ -1495,7 +1480,7 @@ ${oldTermsWarningBlock}
       },
     };
   } catch (err) {
-    throw new Error(formatAiError(err));
+    throw new Error(formatGeminiError(err));
   }
 }
 
