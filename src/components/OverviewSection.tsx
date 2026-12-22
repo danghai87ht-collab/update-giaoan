@@ -24,12 +24,15 @@ export function OverviewSection({
   onLoadSample,
   onStartAnalyze,
 }: OverviewSectionProps) {
-  const textbookCount = session.references.filter((d) => d.category === "textbook").length;
-  const adminCount = session.references.filter((d) => d.category === "admin").length;
-  const changedCount = session.comparisons.filter(
+  const references = Array.isArray(session?.references) ? session.references : [];
+  const lessons = Array.isArray(session?.lessons) ? session.lessons : [];
+  const comparisons = Array.isArray(session?.comparisons) ? session.comparisons : [];
+  const textbookCount = references.filter((d) => d.category === "textbook").length;
+  const adminCount = references.filter((d) => d.category === "admin").length;
+  const changedCount = comparisons.filter(
     (c) => c.status === "updated" || c.status === "replace_suggested"
   ).length;
-  const canAnalyze = session.lessons.length > 0 && session.references.length > 0;
+  const canAnalyze = lessons.length > 0 && references.length > 0;
 
   return (
     <div className="space-y-10">

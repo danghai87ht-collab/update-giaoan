@@ -15,26 +15,8 @@ import { OverviewSection } from "./components/OverviewSection.tsx";
 import { UploadWorkspace } from "./components/UploadWorkspace.tsx";
 import { ComparisonWorkspace } from "./components/ComparisonWorkspace.tsx";
 import { VerificationExportView } from "./components/VerificationExportView.tsx";
-import { DiagnosticsView } from "./components/DiagnosticsView.tsx";
-import { API_CONFIG_ERROR } from "./config/api.ts";
-import { ApiError } from "./services/apiClient.ts";
-import {
-  bulkUpdateComparisons,
-  checkServer,
-  createOrGetSession,
-  deleteSession,
-  loadSampleSession,
-  removeSessionDocument,
-  reorderSessionLessons,
-  reverifySession,
-  rewriteAllUnverifiedItems,
-  rewriteComparisonItem,
-  startSessionAnalysisStream,
-  updateComparisonItem,
-  uploadSessionFiles,
-} from "./services/aiService.ts";
 
-type ActiveTab = "overview" | "upload" | "compare" | "export" | "diagnostics";
+type ActiveTab = "overview" | "upload" | "compare" | "export";
 
 const EMPTY_SESSION: AnalysisSessionSnapshot = {
   sessionId: "",
@@ -46,6 +28,43 @@ const EMPTY_SESSION: AnalysisSessionSnapshot = {
   warnings: [],
   completedAt: null,
 };
+
+function normalizeSession(raw: unknown): AnalysisSessionSnapshot {
+  if (!raw || typeof raw !== "object") {
+    throw new Error("Dữ liệu phiên từ máy chủ không hợp lệ.");
+  }
+  const obj = raw as Partial<AnalysisSessionSnapshot>;
+  if (typeof obj.sessionId !== "string" || !obj.sessionId) {
+    throw new Error("Phản hồi phiên làm việc thiếu sessionId.");
+  }
+  return {
+    sessionId: obj.sessionId,
+    lessons: Array.isArray(obj.lessons) ? obj.lessons : [],
+    references: Array.isArray(obj.references) ? obj.references : [],
+    extractedFacts: Array.isArray(obj.extractedFacts) ? obj.extractedFacts : [],
+    comparisons: Array.isArray(obj.comparisons) ? obj.comparisons : [],
+    verification: obj.verification ?? null,
+    warnings: Array.isArray(obj.warnings) ? obj.warnings : [],
+    completedAt: typeof obj.completedAt === "string" ? obj.completedAt : null,
+  };
+}
+
+async function fetchJson<T>(url: string, init?: RequestInit): Promise<T> {
+  const res = await fetch(url, init);
+  const contentType = res.headers.get("content-type") ?? "";
+  const isJson = contentType.includes("application/json");
+  if (!res.ok) {
+    if (isJson) {
+      const body = (await res.json()) as { error?: string; message?: string };
+      throw new Error(body.error || body.message || `Lỗi máy chủ (${res.status}).`);
+    }
+    throw new Error(`Yêu cầu thất bại (${res.status}).`);
+  }
+  if (!isJson) {
+    throw new Error("Máy chủ trả về dữ liệu không đúng định dạng JSON.");
+  }
+  return (await res.json()) as T;
+}
 
 export default function App() {
   const [activeTab, setActiveTab] = useState<ActiveTab>("overview");
@@ -64,20 +83,16 @@ export default function App() {
 
   const ensureSession = useCallback(async (): Promise<string> => {
     if (session.sessionId) return session.sessionId;
-    const data = await createOrGetSession();
+    const raw = await fetchJson<unknown>("/api/session", { method: "POST" });
+    const data = normalizeSession(raw);
     setSession(data);
     return data.sessionId;
   }, [session.sessionId]);
 
   useEffect(() => {
     let active = true;
-    if (API_CONFIG_ERROR) {
-      setBootError(API_CONFIG_ERROR);
-      return;
-    }
-
-    checkServer()
-      .then(() => createOrGetSession())
+    fetchJson<unknown>("/api/session", { method: "POST" })
+      .then((raw) => normalizeSession(raw))
       .then((data) => {
         if (active) {
           setBootError(null);
@@ -86,11 +101,9 @@ export default function App() {
       })
       .catch((err) => {
         if (!active) return;
-        if (err instanceof ApiError) {
-          setBootError(`${err.message} (${err.remediation})`);
-        } else {
-          setBootError(err instanceof Error ? err.message : "Lỗi khởi tạo ứng dụng.");
-        }
+        setBootError(
+          err instanceof Error ? err.message : "Không thể khởi tạo phiên làm việc."
+        );
       });
     return () => {
       active = false;
@@ -102,8 +115,19 @@ export default function App() {
     setIsUploading(category);
     try {
       const sid = await ensureSession();
-      const data = await uploadSessionFiles(sid, category, files);
-      setSession(data);
+      const formData = new FormData();
+      formData.append("category", category);
+      for (const file of files) {
+        formData.append("files", file);
+      }
+      const data = await fetchJson<AnalysisSessionSnapshot & { uploadErrors?: string[] }>(
+        `/api/session/${sid}/upload`,
+        {
+          method: "POST",
+          body: formData,
+        }
+      );
+      setSession(normalizeSession(data));
       if (Array.isArray(data.uploadErrors) && data.uploadErrors.length > 0) {
         setUploadNotice({
           type: "error",
@@ -123,7 +147,11 @@ export default function App() {
   const handleRemoveDoc = async (docId: string) => {
     if (!session.sessionId) return;
     try {
-      setSession(await removeSessionDocument(session.sessionId, docId));
+      const raw = await fetchJson<unknown>(
+        `/api/session/${session.sessionId}/documents/${docId}`,
+        { method: "DELETE" }
+      );
+      setSession(normalizeSession(raw));
     } catch (err) {
       setUploadNotice({
         type: "error",
@@ -135,7 +163,15 @@ export default function App() {
   const handleReorderLessons = async (orderIds: string[]) => {
     if (!session.sessionId) return;
     try {
-      setSession(await reorderSessionLessons(session.sessionId, orderIds));
+      const raw = await fetchJson<unknown>(
+        `/api/session/${session.sessionId}/lessons/reorder`,
+        {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ orderIds }),
+        }
+      );
+      setSession(normalizeSession(raw));
     } catch (err) {
       setUploadNotice({
         type: "error",
@@ -151,11 +187,13 @@ export default function App() {
     setProgress(null);
     try {
       const sid = await ensureSession();
-      const data = await loadSampleSession(sid);
-      setSession(data);
+      const raw = await fetchJson<unknown>(`/api/session/${sid}/load-sample`, {
+        method: "POST",
+      });
+      setSession(normalizeSession(raw));
       setUploadNotice({
         type: "info",
-        text: "Đã nạp bộ tệp DOCX mẫu (Giáo án Địa lí 12 + Tài liệu cập nhật đối chiếu). Nhấn “NGHIÊN CỨU VÀ ĐỐI CHIẾU TÀI LIỆU” để chạy phân tích thật bằng Gemini.",
+        text: "Đã nạp bộ tệp DOCX mẫu (Giáo án Địa lí 12 + Tài liệu cập nhật đối chiếu). Nhấn “NGHIÊN CỨU VÀ ĐỐI CHIẾU TÀI LIỆU” để chạy phân tích bằng Gemini.",
       });
       setActiveTab("upload");
     } catch (err) {
@@ -170,10 +208,13 @@ export default function App() {
 
   const handleClearSession = async () => {
     if (session.sessionId) {
-      await deleteSession(session.sessionId).catch(() => undefined);
+      await fetch(`/api/session/${session.sessionId}`, { method: "DELETE" }).catch(
+        () => undefined
+      );
     }
     try {
-      setSession(await createOrGetSession());
+      const raw = await fetchJson<unknown>("/api/session", { method: "POST" });
+      setSession(normalizeSession(raw));
     } catch {
       setSession(EMPTY_SESSION);
     }
@@ -203,13 +244,25 @@ export default function App() {
       step: 1,
       totalSteps: 6,
       stageLabel: "Bước 1/6 · Khởi tạo đọc tài liệu",
-      detail: "Đang gửi yêu cầu phân tích bảo mật tới máy chủ...",
+      detail: "Đang gửi yêu cầu phân tích tới máy chủ...",
       percent: 5,
     });
 
     try {
       const sid = await ensureSession();
-      const res = await startSessionAnalysisStream(sid);
+      const res = await fetch(`/api/session/${sid}/analyze`, {
+        method: "POST",
+      });
+      if (!res.ok) {
+        let msg = `Không thể bắt đầu phân tích (${res.status}).`;
+        try {
+          const body = (await res.json()) as { error?: string };
+          if (body.error) msg = body.error;
+        } catch {
+          // ignore
+        }
+        throw new Error(msg);
+      }
       if (!res.body) {
         throw new Error("Máy chủ không trả về luồng dữ liệu phân tích.");
       }
@@ -226,14 +279,12 @@ export default function App() {
         buffer = events.pop() ?? "";
 
         for (const chunk of events) {
-          const line = chunk
-            .split("\n")
-            .find((l) => l.startsWith("data: "));
+          const line = chunk.split("\n").find((l) => l.startsWith("data: "));
           if (!line) continue;
           const evt = JSON.parse(line.slice(6)) as AnalysisProgressEvent;
           setProgress(evt);
           if (evt.type === "complete" && evt.payload) {
-            setSession(evt.payload);
+            setSession(normalizeSession(evt.payload));
             setTimeout(() => setActiveTab("compare"), 450);
           } else if (evt.type === "error") {
             setAnalysisError(evt.error || evt.detail);
@@ -254,16 +305,30 @@ export default function App() {
     payload: { decision?: DecisionState; teacherEditedSnippet?: string }
   ) => {
     if (!session.sessionId) return;
-    const data = await updateComparisonItem(session.sessionId, itemId, payload);
-    setSession(data);
+    const raw = await fetchJson<unknown>(
+      `/api/session/${session.sessionId}/comparisons/${itemId}`,
+      {
+        method: "PATCH",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(payload),
+      }
+    );
+    setSession(normalizeSession(raw));
   };
 
   const handleBulkAction = async (
     action: "accept_all_sourced" | "reject_all_pending" | "reset_pending"
   ) => {
     if (!session.sessionId) return;
-    const data = await bulkUpdateComparisons(session.sessionId, action);
-    setSession(data);
+    const raw = await fetchJson<unknown>(
+      `/api/session/${session.sessionId}/comparisons/bulk`,
+      {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ action }),
+      }
+    );
+    setSession(normalizeSession(raw));
   };
 
   const handleRewriteItem = async (
@@ -277,12 +342,15 @@ export default function App() {
   }> => {
     if (!session.sessionId) return { ok: false, error: "Phiên chưa sẵn sàng." };
     try {
-      const data = await rewriteComparisonItem(
-        session.sessionId,
-        itemId,
-        supplementaryNote
-      );
-      if (data.snapshot) setSession(data.snapshot);
+      const data = await fetchJson<{
+        updatedItem?: { rewriteAudit?: { outcome?: string } };
+        snapshot?: unknown;
+      }>(`/api/session/${session.sessionId}/comparisons/${itemId}/rewrite`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ supplementaryNote }),
+      });
+      if (data.snapshot) setSession(normalizeSession(data.snapshot));
       const outcome = data.updatedItem?.rewriteAudit?.outcome;
       const msg =
         outcome === "rewritten_verified"
@@ -309,8 +377,18 @@ export default function App() {
   }> => {
     if (!session.sessionId) return { ok: false, error: "Phiên chưa sẵn sàng." };
     try {
-      const data = await rewriteAllUnverifiedItems(session.sessionId);
-      if (data.snapshot) setSession(data.snapshot);
+      const data = await fetchJson<{
+        summary: {
+          total: number;
+          rewrittenVerified: number;
+          rewrittenWithWarnings: number;
+          stillInsufficient: number;
+        };
+        snapshot?: unknown;
+      }>(`/api/session/${session.sessionId}/comparisons/rewrite-unverified`, {
+        method: "POST",
+      });
+      if (data.snapshot) setSession(normalizeSession(data.snapshot));
       const s = data.summary;
       return {
         ok: true,
@@ -331,7 +409,11 @@ export default function App() {
     if (!session.sessionId) return;
     setIsReverifying(true);
     try {
-      setSession(await reverifySession(session.sessionId));
+      const raw = await fetchJson<unknown>(
+        `/api/session/${session.sessionId}/reverify`,
+        { method: "POST" }
+      );
+      setSession(normalizeSession(raw));
     } finally {
       setIsReverifying(false);
     }
@@ -342,7 +424,6 @@ export default function App() {
     { id: "upload", label: "Tải tài liệu" },
     { id: "compare", label: "Đối chiếu" },
     { id: "export", label: "Kiểm tra & Xuất" },
-    { id: "diagnostics", label: "Chẩn đoán" },
   ];
 
   return (
@@ -350,7 +431,6 @@ export default function App() {
       {/* Strict 3-zone Top Bar */}
       <header className="sticky top-0 z-30 bg-white/95 backdrop-blur-sm border-b border-slate-200">
         <div className="max-w-[1360px] mx-auto px-4 sm:px-6 lg:px-8 h-16 flex items-center justify-between gap-4 md:gap-8">
-          {/* Zone 1: Single-element brand wordmark */}
           <button
             type="button"
             onClick={() => setActiveTab("overview")}
@@ -359,7 +439,6 @@ export default function App() {
             GIÁO ÁN UPDATE AI
           </button>
 
-          {/* Zone 2: Clean single-line text nav links */}
           <nav
             aria-label="Điều hướng chính"
             className="hidden md:flex items-center gap-6 lg:gap-8 text-sm font-medium"
@@ -383,7 +462,6 @@ export default function App() {
             })}
           </nav>
 
-          {/* Zone 3: Single primary action */}
           <div className="shrink-0">
             <button
               type="button"
@@ -426,7 +504,6 @@ export default function App() {
         </nav>
       </header>
 
-      {/* Main Content */}
       <main className="flex-1 max-w-[1360px] w-full mx-auto px-4 sm:px-6 lg:px-8 py-8 md:py-10">
         {bootError && (
           <div className="mb-6 p-4 rounded-xl bg-red-50 border border-red-200 text-sm text-red-900">
@@ -483,8 +560,6 @@ export default function App() {
             onGoToUpload={() => setActiveTab("upload")}
           />
         )}
-
-        {activeTab === "diagnostics" && <DiagnosticsView />}
       </main>
 
       <footer className="border-t border-slate-200 bg-white">

@@ -330,7 +330,7 @@ export function VerificationExportView({
                     onClick={() =>
                       handleDownload(
                         `clean-${lesson.id}`,
-                        `/session/${session.sessionId}/export/lesson/${lesson.id}?mode=clean`,
+                        `/api/session/${session.sessionId}/export/lesson/${lesson.id}?mode=clean`,
                         `${lesson.name.replace(/\.[^.]+$/, "")}_Hoan_chinh.docx`
                       )
                     }
@@ -349,7 +349,7 @@ export function VerificationExportView({
                     onClick={() =>
                       handleDownload(
                         `tracked-${lesson.id}`,
-                        `/session/${session.sessionId}/export/lesson/${lesson.id}?mode=tracked`,
+                        `/api/session/${session.sessionId}/export/lesson/${lesson.id}?mode=tracked`,
                         `${lesson.name.replace(/\.[^.]+$/, "")}_Theo_doi_thay_doi.docx`
                       )
                     }
@@ -376,7 +376,7 @@ export function VerificationExportView({
             onClick={() =>
               handleDownload(
                 "report-docx",
-                `/session/${session.sessionId}/export/report`,
+                `/api/session/${session.sessionId}/export/report`,
                 "Bao_cao_doi_chieu_giao_an.docx"
               )
             }
@@ -398,7 +398,7 @@ export function VerificationExportView({
             onClick={() =>
               handleDownload(
                 "unverified-docx",
-                `/session/${session.sessionId}/export/unverified?format=docx`,
+                `/api/session/${session.sessionId}/export/unverified?format=docx`,
                 "Danh_sach_chua_du_can_cu.docx"
               )
             }
@@ -420,7 +420,7 @@ export function VerificationExportView({
             onClick={() =>
               handleDownload(
                 "unverified-xlsx",
-                `/session/${session.sessionId}/export/unverified?format=xlsx`,
+                `/api/session/${session.sessionId}/export/unverified?format=xlsx`,
                 "Danh_sach_chua_du_can_cu.xlsx"
               )
             }
